@@ -296,8 +296,10 @@ async function executeTool(toolName, args) {
     get_tabs: toolGetTabs,
     open_tab: toolOpenTab,
     close_tab: toolCloseTab,
+    activate_tab: toolActivateTab,
     navigate: toolNavigate,
     click: toolClick,
+    drag: toolDrag,
     type: toolType,
     select: toolSelect,
     screenshot: toolScreenshot,
@@ -802,6 +804,43 @@ async function pageOps(command, args) {
     }
   }
 
+  // Source and drop coordinates for a drag, resolved in one pass so that scrolling the
+  // source into view cannot invalidate the target's coordinates afterwards.
+  if (command === "drag_points") {
+    const source = await resolveMatches(selectors, index, timeoutMs, pollMs)
+    if (!source.chosen) {
+      return { ok: false, error: `Element not found for selectors: ${selectors.join(", ")}` }
+    }
+    const targetSelectors = normalizeSelectorList(options.targetSelector)
+    const target = await resolveMatches(targetSelectors, options.targetIndex || 0, timeoutMs, pollMs)
+    if (!target.chosen) {
+      return { ok: false, error: `Drop target not found for selectors: ${targetSelectors.join(", ")}` }
+    }
+    try {
+      source.chosen.scrollIntoView({ block: "nearest", inline: "nearest" })
+    } catch {}
+    const clampX = (x) => Math.min(Math.max(x, 0), window.innerWidth - 1)
+    const clampY = (y) => Math.min(Math.max(y, 0), window.innerHeight - 1)
+    const from = source.chosen.getBoundingClientRect()
+    const to = target.chosen.getBoundingClientRect()
+    if (!from.width || !from.height || !to.width || !to.height) {
+      return { ok: false, error: "Drag source or target has zero size" }
+    }
+    const inset = Math.min(4, to.height / 4)
+    const dropY = {
+      top: to.top + inset,
+      center: to.top + to.height / 2,
+      bottom: to.bottom - inset,
+    }[options.targetPosition || "center"] ?? to.top + to.height / 2
+    return {
+      ok: true,
+      sourceUsed: source.selectorUsed,
+      targetUsed: target.selectorUsed,
+      from: { x: clampX(from.left + from.width / 2), y: clampY(from.top + from.height / 2) },
+      to: { x: clampX(to.left + to.width / 2), y: clampY(dropY) },
+    }
+  }
+
   if (command === "type") {
     const text = options.text
     const shouldClear = !!options.clear
@@ -1147,6 +1186,13 @@ async function toolOpenTab({ url, active = true }) {
   return { tabId: tab.id, content: { tabId: tab.id, url: tab.url, active: tab.active } }
 }
 
+async function toolActivateTab({ tabId }) {
+  const tab = await getTabById(tabId)
+  await chrome.tabs.update(tab.id, { active: true })
+  await chrome.windows.update(tab.windowId, { focused: true })
+  return { tabId: tab.id, content: `Activated tab ${tab.id} (${tab.title || tab.url})` }
+}
+
 async function toolCloseTab({ tabId }) {
   if (!Number.isFinite(tabId)) throw new Error("tabId is required")
   await chrome.tabs.remove(tabId)
@@ -1187,6 +1233,19 @@ async function toolNavigate({ url, tabId }) {
 // released again afterwards, so the "is debugging this browser" banner doesn't
 // linger; one already opened by the console/errors tools is borrowed and left
 // exactly as we found it.
+// A session can be left attached by an earlier call that never finished (e.g. a screenshot of a
+// background tab that never produced a frame). detach() only succeeds for sessions this
+// extension owns, so a DevTools window or another extension is never kicked off.
+async function attachRecoveringStale(tabId) {
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3")
+  } catch (e) {
+    if (!/already attached/i.test(e?.message || "")) throw e
+    await chrome.debugger.detach({ tabId })
+    await chrome.debugger.attach({ tabId }, "1.3")
+  }
+}
+
 async function withDebuggerSession(tabId, fn) {
   const availability = await ensureDebuggerAvailable()
   if (!availability.ok) return { ok: false, reason: availability.reason }
@@ -1196,7 +1255,7 @@ async function withDebuggerSession(tabId, fn) {
 
   if (!alreadyAttached) {
     try {
-      await chrome.debugger.attach({ tabId }, "1.3")
+      await attachRecoveringStale(tabId)
       borrowed = true
     } catch (e) {
       return { ok: false, reason: e?.message || String(e) }
@@ -1266,6 +1325,90 @@ async function toolClick({ selector, tabId, index = 0, timeoutMs, pollMs }) {
   return {
     tabId: tab.id,
     content: `Clicked ${used} (synthetic -- trusted click unavailable: ${trustedReason})`,
+  }
+}
+
+const DRAG_STEPS = 8
+
+const interpolate = (from, to, steps) =>
+  Array.from({ length: steps }, (_, i) => ({
+    x: from.x + ((to.x - from.x) * (i + 1)) / steps,
+    y: from.y + ((to.y - from.y) * (i + 1)) / steps,
+  }))
+
+// Resolves with the drag data of the next `Input.dragIntercepted` event on `tabId`, or
+// undefined once `settle()` is called without one (pointer-based drag libraries).
+function awaitDragIntercept(tabId) {
+  let done
+  const result = new Promise((resolve) => {
+    const listener = (source, method, params) => {
+      if (source.tabId !== tabId || method !== "Input.dragIntercepted") return
+      done(params?.data)
+    }
+    done = (data) => {
+      chrome.debugger.onEvent.removeListener(listener)
+      resolve(data)
+    }
+    chrome.debugger.onEvent.addListener(listener)
+  })
+  return { result, settle: () => done(undefined) }
+}
+
+// Real drag gesture through CDP. With drag interception on, a native (HTML5) drag that the
+// page starts is handed back to us and replayed onto the target with dispatchDragEvent --
+// the same approach Puppeteer uses. When no native drag starts, the plain mouse gesture is
+// completed instead, which is what pointer-event drag libraries listen for.
+async function dispatchTrustedDrag(tabId, from, to) {
+  return withDebuggerSession(tabId, async () => {
+    const send = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params)
+    const mouse = (type, { x, y }, buttons) =>
+      send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: type === "mouseMoved" ? 0 : 1 })
+
+    await send("Input.setInterceptDrags", { enabled: true })
+    const intercept = awaitDragIntercept(tabId)
+    try {
+      await mouse("mouseMoved", from, 0)
+      await mouse("mousePressed", from, 1)
+      // Nudge past the browser's drag threshold so a native drag can start.
+      await mouse("mouseMoved", { x: from.x + 6, y: from.y + 6 }, 1)
+      await mouse("mouseMoved", { x: from.x + 12, y: from.y + 12 }, 1)
+      setTimeout(intercept.settle, 150)
+      const data = await intercept.result
+
+      if (data) {
+        const drag = (type, { x, y }) => send("Input.dispatchDragEvent", { type, x, y, data })
+        await drag("dragEnter", to)
+        for (const point of interpolate(from, to, DRAG_STEPS)) await drag("dragOver", point)
+        await drag("dragOver", to)
+        await drag("drop", to)
+        await mouse("mouseReleased", to, 0)
+        return { ok: true, mode: "html5" }
+      }
+
+      for (const point of interpolate(from, to, DRAG_STEPS)) await mouse("mouseMoved", point, 1)
+      await mouse("mouseMoved", to, 1)
+      await mouse("mouseReleased", to, 0)
+      return { ok: true, mode: "pointer" }
+    } finally {
+      intercept.settle()
+      await send("Input.setInterceptDrags", { enabled: false }).catch(() => {})
+    }
+  })
+}
+
+async function toolDrag({ selector, targetSelector, tabId, index = 0, targetIndex = 0, targetPosition, timeoutMs, pollMs }) {
+  if (!selector) throw new Error("Selector is required")
+  if (!targetSelector) throw new Error("targetSelector is required")
+  const tab = await getTabById(tabId)
+  const points = await runInPage(tab.id, "drag_points", {
+    selector, targetSelector, index, targetIndex, targetPosition, timeoutMs, pollMs,
+  })
+  if (!points?.ok) throw new Error(points?.error || "Could not resolve drag points")
+  const result = await dispatchTrustedDrag(tab.id, points.from, points.to)
+  if (!result.ok) throw new Error(`Trusted drag unavailable: ${result.reason}`)
+  return {
+    tabId: tab.id,
+    content: `Dragged ${points.sourceUsed || selector} -> ${points.targetUsed || targetSelector} (${result.mode})`,
   }
 }
 

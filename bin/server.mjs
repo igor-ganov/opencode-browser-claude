@@ -28,6 +28,7 @@ import {
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { EXTENSION_TOOLS, createExtensionTools, discoverBroker } from "./extension-tools.mjs";
 
 const BRIDGE_VERSION = "1.0.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
@@ -231,9 +232,26 @@ async function loadTools() {
       inputSchema: buildInputSchema(def?.args),
     }));
     log(`loaded ${toolList.length} tools from ${pluginPath}`);
+    await loadExtensionTools();
   } catch (err) {
     log(`FATAL: failed to load plugin from ${pluginPath}: ${err?.stack || err}`);
   }
+}
+
+// Tools that exist only in this repo's patched extension; skipped when the plugin
+// cannot tell us its broker session (they would not share tab ownership otherwise).
+async function loadExtensionTools() {
+  const broker = await discoverBroker(toolMap);
+  if (!broker) {
+    log("extension-only tools disabled: plugin did not report sessionId/brokerSocket");
+    return;
+  }
+  toolMap = { ...toolMap, ...createExtensionTools(broker) };
+  toolList = [
+    ...toolList,
+    ...EXTENSION_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+  ];
+  log(`added extension-only tools: ${EXTENSION_TOOLS.map((t) => t.name).join(", ")}`);
 }
 
 /* ------------------------------------------------------------------ *

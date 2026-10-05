@@ -74,6 +74,27 @@ whatever is topmost there, exactly as a human click would. If a banner, toast
 or modal overlays the target, dismiss it first; retrying the same selector will
 keep hitting the overlay.
 
+## Dragging
+
+`browser_drag({ selector, targetSelector, targetPosition })` performs a real drag
+through the debugger. The result names the path taken:
+
+- `(html5)` — the page started a native drag (react-dnd, `draggable`); it was
+  replayed onto the target with drag events.
+- `(pointer)` — no native drag started, so a plain press-move-release gesture
+  was sent. If nothing moved, the row is probably only draggable by a **handle**:
+  point `selector` at the handle element (often the first child with an icon).
+
+`targetPosition` chooses the drop point on the target: `top` inserts before it,
+`bottom` after it, `center` (default) drops onto it. Always re-query the list
+afterwards to confirm the new order, then save if the page asks.
+
+Background tabs do not render frames: screenshots and trusted input can stall on
+them. Call `browser_activate_tab({ tabId })` first when the tab is not in front.
+
+A comma inside an attribute value (`[aria-label="WESII, server actions"]`) is
+read as a selector separator — match with `^=` / `$=` instead.
+
 ## Selecting options
 
 - Use `browser_select` for native `<select>` elements
