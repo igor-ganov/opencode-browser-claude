@@ -11,7 +11,8 @@
  *
  * The `vivaldi` model adds what was measured in Vivaldi 8.2 on Windows 11 (shell-hook log of
  * HSHELL_FLASH and chrome.windows.onFocusChanged, 2026-11-09):
- * - windows.create activates the new window shortly after it resolves, `focused: false` or not;
+ * - windows.create activates the new window shortly after it resolves, `focused: false` or not,
+ *   and again once the window is shown, which can be after focus was handed back once;
  * - tabs.create into a window that is not the active one activates that window;
  * - tabs.move and tabs.update({ active: true }) never activate a window.
  * When another application has the foreground (`foreground: false`), Windows refuses those
@@ -48,6 +49,7 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
   ]);
   const session = new Map();
   const flashing = new Set();
+  const hiddenTabs = new Set();
   const focusChanged = event();
   const calls = [];
   let nextId = 100;
@@ -65,6 +67,7 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
     focusChanged.emit(id);
   };
   const activateLater = (id) => setTimeout(() => activateWindow(id));
+  const activateTwiceLater = (id) => setTimeout(() => { activateWindow(id); activateLater(id); });
   const activateTab = (tab) => {
     [...tabs.values()].filter((t) => t.windowId === tab.windowId).forEach((t) => { t.active = t.id === tab.id; });
   };
@@ -80,10 +83,10 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
     return win;
   };
 
-  const createTab = ({ windowId, url, active = true }) => {
+  const createTab = ({ windowId, url, active = true }, newWindow = false) => {
     const tab = { id: nextId++, windowId: windowId ?? focusedWindow().id, active: false, url: url ?? "chrome://newtab/", title: "" };
     requireWindow(tab.windowId);
-    if (vivaldi) activateLater(tab.windowId);
+    if (vivaldi && windowId !== undefined && !newWindow) activateLater(tab.windowId);
     tabs.set(tab.id, tab);
     if (active) activateTab(tab);
     return tab;
@@ -120,8 +123,9 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
         record("windows.create", opts);
         const win = { id: nextId++, focused: false, state: opts.state ?? "normal", type: opts.type ?? "normal" };
         windows.set(win.id, win);
-        createTab({ windowId: win.id, url: opts.url, active: true });
+        createTab({ windowId: win.id, url: opts.url, active: true }, true);
         if (opts.focused !== false) activateWindow(win.id);
+        if (vivaldi) activateTwiceLater(win.id);
         return copyWindow(win, true);
       },
       update: async (id, opts) => {
@@ -176,12 +180,14 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
     debugger: {
       attach: async () => {},
       detach: async () => {},
-      sendCommand: async (_target, method) =>
+      // A page that is not rendering (background tab, minimised window) never answers
+      // Page.captureScreenshot, as measured in Vivaldi 8.2; it reports itself hidden.
+      sendCommand: ({ tabId }, method, params) =>
         method === "Page.captureScreenshot"
-          ? { data: "AAAA" }
-          : method === "Runtime.evaluate"
-            ? { result: { value: "visible" } }
-            : {},
+          ? (hiddenTabs.has(tabId) ? new Promise(() => {}) : Promise.resolve({ data: "AAAA" }))
+          : method === "Runtime.evaluate" && params?.expression === "document.visibilityState"
+            ? Promise.resolve({ result: { value: hiddenTabs.has(tabId) ? "hidden" : "visible" } })
+            : Promise.resolve(method === "Runtime.evaluate" ? { result: { value: "v" } } : {}),
       onEvent: event(),
       onDetach: event(),
     },
@@ -197,7 +203,7 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
     userActiveTabId: [...tabs.values()].find((t) => t.windowId === USER_WINDOW && t.active)?.id,
   });
 
-  return { chrome, calls, tabs, windows, flashing, userView };
+  return { chrome, calls, tabs, windows, flashing, hiddenTabs, userView };
 };
 
 const loadExtension = async (model) => {
@@ -207,7 +213,8 @@ const loadExtension = async (model) => {
   vm.runInContext(source, context, { filename: "background.js" });
   // Lets activations the fake schedules after a call resolves (Vivaldi) run, and the
   // extension react to them, before the test looks at the browser.
-  const settle = () => new Promise((resolve) => setTimeout(resolve)).then(() => new Promise((resolve) => setTimeout(resolve)));
+  const tick = () => new Promise((resolve) => setTimeout(resolve));
+  const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
   const executeTool = async (tool, args) => {
     const result = await context.executeTool(tool, args);
     await settle();
@@ -312,6 +319,12 @@ for (const { name, model } of MODELS) {
     assert.deepEqual(focusStealingCalls(ext.calls), []);
   });
 }
+
+test("a screenshot of a page that renders no frames fails at once instead of hanging", { timeout: 2000 }, async () => {
+  const ext = await loadExtension();
+  ext.hiddenTabs.add(USER_OTHER_TAB);
+  await assert.rejects(ext.executeTool("screenshot", { tabId: USER_OTHER_TAB }), /not rendering/);
+});
 
 test("activate_tab is the one tool that still brings a tab and its window to the front", async () => {
   const ext = await loadExtension();
