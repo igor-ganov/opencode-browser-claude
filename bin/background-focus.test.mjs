@@ -50,6 +50,7 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
   const session = new Map();
   const flashing = new Set();
   const hiddenTabs = new Set();
+  const occludedTabs = new Set();
   const focusChanged = event();
   const calls = [];
   let nextId = 100;
@@ -182,9 +183,11 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
       detach: async () => {},
       // A page that is not rendering (background tab, minimised window) never answers
       // Page.captureScreenshot, as measured in Vivaldi 8.2; it reports itself hidden.
+      // A window fully covered by another browser window (Chromium's native occlusion on
+      // Windows) renders nothing either, but its page still reports itself visible.
       sendCommand: ({ tabId }, method, params) =>
         method === "Page.captureScreenshot"
-          ? (hiddenTabs.has(tabId) ? new Promise(() => {}) : Promise.resolve({ data: "AAAA" }))
+          ? (hiddenTabs.has(tabId) || occludedTabs.has(tabId) ? new Promise(() => {}) : Promise.resolve({ data: "AAAA" }))
           : method === "Runtime.evaluate" && params?.expression === "document.visibilityState"
             ? Promise.resolve({ result: { value: hiddenTabs.has(tabId) ? "hidden" : "visible" } })
             : Promise.resolve(method === "Runtime.evaluate" ? { result: { value: "v" } } : {}),
@@ -203,7 +206,7 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
     userActiveTabId: [...tabs.values()].find((t) => t.windowId === USER_WINDOW && t.active)?.id,
   });
 
-  return { chrome, calls, tabs, windows, flashing, hiddenTabs, userView };
+  return { chrome, calls, tabs, windows, flashing, hiddenTabs, occludedTabs, userView };
 };
 
 const loadExtension = async (model) => {
@@ -324,6 +327,13 @@ test("a screenshot of a page that renders no frames fails at once instead of han
   const ext = await loadExtension();
   ext.hiddenTabs.add(USER_OTHER_TAB);
   await assert.rejects(ext.executeTool("screenshot", { tabId: USER_OTHER_TAB }), /not rendering/);
+});
+
+test("a screenshot of a covered window that renders no frames fails after frameTimeoutMs", { timeout: 2000 }, async () => {
+  const ext = await loadExtension();
+  const opened = await ext.executeTool("open_tab", { url: "https://agent.example/" });
+  ext.occludedTabs.add(opened.tabId);
+  await assert.rejects(ext.executeTool("screenshot", { tabId: opened.tabId, frameTimeoutMs: 50 }), /no frame/);
 });
 
 test("activate_tab is the one tool that still brings a tab and its window to the front", async () => {
