@@ -36,8 +36,10 @@ export const EXTENSION_TOOLS = [
     name: "browser_activate_tab",
     extensionTool: "activate_tab",
     description:
-      "Bring a tab to the front and focus its window. Background tabs do not render frames, so " +
-      "screenshots and trusted input may stall on them; activate the tab first.",
+      "Bring a tab to the front and focus its window. This takes the user's focus: the only tool " +
+      "that does. Tabs from browser_open_tab live in an unfocused agent window and need no " +
+      "activation; use this only for a tab in the user's own windows that must render, or when a " +
+      "screenshot reports that the agent window renders no frame.",
     inputSchema: {
       type: "object",
       properties: { tabId: { type: "number" } },

@@ -29,7 +29,8 @@ browser tools.** They are disabled by policy on this machine. Use the
 ## Best-practice workflow
 
 1. Check connection/tabs with `browser_status` and `browser_get_tabs`
-2. Open new tabs with `browser_open_tab` (optionally `{ url, active }`)
+2. Open new tabs with `browser_open_tab({ url })`; they go to the agent window
+   (see "Working in the background")
 3. Navigate with `browser_navigate` if needed
 4. Wait for UI by polling with `browser_query` + `timeoutMs`
 5. Discover candidates with `browser_query` `mode=list`
@@ -89,14 +90,39 @@ through the debugger. The result names the path taken:
 `bottom` after it, `center` (default) drops onto it. Always re-query the list
 afterwards to confirm the new order, then save if the page asks.
 
-Background tabs do not render frames: screenshots and trusted input can stall on
-them. Call `browser_activate_tab({ tabId })` first when the tab is not in front.
+## Working in the background
+
+The user keeps working while you drive the browser. No tool except
+`browser_activate_tab` changes the active tab of the user's windows or focuses a
+window.
+
+- `browser_open_tab` puts every tab in one **agent window**: a separate browser
+  window, created unfocused the first time and reused afterwards. Each new tab is
+  shown inside that window only; the `active` argument is ignored. The result and
+  `browser_get_tabs` mark these tabs with `agentWindow: true`; `windowFocused`
+  tells which window has focus.
+- A window renders only its active tab. Screenshot, click, drag and key tools
+  bring their tab forward **inside the agent window**, so several agent tabs work
+  without help.
+- Trusted click, type, key and drag work while the agent window sits behind other
+  windows. A **screenshot** needs a rendered frame: when the agent window is fully
+  covered by another browser window, or minimised, it fails within 5 s with a
+  message saying so. Check the page with `browser_query` / `browser_evaluate`
+  instead; take a screenshot only when one is really needed.
+- In Vivaldi, creating the agent window flickers focus for a few tens of
+  milliseconds; the extension hands focus straight back. Opening later tabs moves
+  nothing.
+- `browser_activate_tab({ tabId })` brings a tab and its window to the front and
+  **takes the user's focus**. Use it only when the user asked for it, or for a tab
+  in the user's own windows that must render. Never use it for routine work.
+- If the agent window was closed, the next `browser_open_tab` creates a new one.
+- Do not close or navigate tabs you did not open.
 
 ## When clicks report success but nothing happens
 
-A minimised or occluded window renders no frames. `browser_click` still answers
-"Clicked ... (trusted)", but the mouse event hits nothing, and screenshots time out.
-Two tools work without a rendered frame:
+A minimised window, or a background tab of the user's window, renders no frames.
+`browser_click` still answers "Clicked ... (trusted)", but the mouse event hits
+nothing, and screenshots fail. Two tools work without a rendered frame:
 
 - `browser_evaluate({ expression, tabId })` runs JavaScript in the page's main world
   (promises awaited, value returned as JSON). Use it to call `el.click()`, to dispatch
@@ -156,8 +182,9 @@ read as a selector separator — match with `^=` / `$=` instead.
   be a different button by the time you click it. Use `text:`, `aria:`,
   `label:` or a specific CSS selector; if you must use an index, re-query
   immediately before clicking.
-- `browser_screenshot` captures the tab you name, including background tabs. If
-  it cannot, it errors — it will never hand back a different tab's contents.
+- `browser_screenshot` captures the tab you name. If that tab renders no frame
+  (background tab of the user's window, minimised or fully covered window) it
+  errors with the reason; it never hands back a different tab's contents.
 - **Verify what you typed.** `browser_type` reports the text it sent, not what
   landed. Read it back with `browser_query` `mode=value` — markdown editors and
   rich text fields can swallow or transform input.

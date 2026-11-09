@@ -96,6 +96,39 @@ completed; it does not confirm that the intended element received the click or
 that the expected action occurred. Verify the resulting page state after clicks,
 regardless of tab visibility.
 
+## Background work: the agent window
+
+No tool except `browser_activate_tab` changes the active tab of the user's windows
+or focuses a window. `browser_open_tab` puts tabs in an **agent window**, created
+once with `chrome.windows.create({ focused: false, state: "normal" })` and reused
+(its id is kept in `chrome.storage.session`). A window renders its active tab, so
+screenshot, click, drag and key tools bring their tab forward inside the agent
+window only.
+
+Measured in Vivaldi 8.2 on Windows 11 (2026-11-09, shell hook for
+`HSHELL_FLASH` plus `chrome.windows.onFocusChanged`):
+
+- Vivaldi activates a window created with `focused: false` (Chromium itself shows
+  it with `ShowInactive()`), once on creation and again once shown. With another
+  app in front, Windows refuses the activation and flashes the taskbar button.
+  The extension answers each activation within 3 s of creation by focusing the
+  previous window again and calling `windows.update(id, { drawAttention: false })`.
+  With the user's Vivaldi window in front, foreground stayed on it; the agent
+  window held activation for about 36 ms.
+- `tabs.create` into an inactive window activates it; `tabs.move` and
+  `tabs.update({ active: true })` do not. New agent tabs are therefore created
+  inactive in the already-active window, moved into the agent window and shown
+  there. No activation and no flash were logged for them.
+- A background tab renders nothing: `Page.captureScreenshot` and screencast
+  frames never arrive and `visibilityState` is `hidden`. The screenshot tool
+  fails at once.
+- A window fully covered by another browser window also renders nothing, while
+  `visibilityState` stays `visible`; `captureVisibleTab` stalls too. Trusted
+  click, type, key and drag still worked there. The screenshot tool gives up after
+  5 s. Starting the browser with `--disable-backgrounding-occluded-windows`
+  makes Chromium treat occluded windows as visible
+  (`content/browser/web_contents/web_contents_impl.cc`).
+
 ## Verify
 
 ```bash

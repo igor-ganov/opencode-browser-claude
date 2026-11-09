@@ -1619,7 +1619,18 @@ const readVisibility = async (tabId) =>
     })
   )?.result?.value
 
-async function toolScreenshot({ tabId }) {
+// A window fully covered by other browser windows renders no frames (Chromium's native
+// window occlusion on Windows) while its page still reports itself visible, so the wait
+// for a frame is bounded.
+const SCREENSHOT_FRAME_TIMEOUT_MS = 5000
+
+const withDeadline = (promise, ms, onTimeout) => {
+  let timer
+  const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve(onTimeout()), ms) })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
+}
+
+async function toolScreenshot({ tabId, frameTimeoutMs = SCREENSHOT_FRAME_TIMEOUT_MS }) {
   const tab = await getRenderableTab(tabId)
 
   // `captureVisibleTab` ignores the tab id entirely and grabs whatever its
@@ -1630,12 +1641,10 @@ async function toolScreenshot({ tabId }) {
     // A hidden page (background tab, minimised window) produces no frame, and
     // Page.captureScreenshot would wait for one forever.
     if ((await readVisibility(tab.id)) === "hidden") return { ok: false, hidden: true }
-    const result = await chrome.debugger.sendCommand({ tabId: tab.id }, "Page.captureScreenshot", {
-      format: "png",
-      captureBeyondViewport: false,
-    })
-    if (!result?.data) return { ok: false, reason: "Page.captureScreenshot returned no data" }
-    return { ok: true, data: result.data }
+    const capture = chrome.debugger
+      .sendCommand({ tabId: tab.id }, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false })
+      .then((result) => (result?.data ? { ok: true, data: result.data } : { ok: false, reason: "Page.captureScreenshot returned no data" }))
+    return await withDeadline(capture, frameTimeoutMs, () => ({ ok: false, stalled: true }))
   })
 
   if (shot.ok) {
@@ -1648,6 +1657,16 @@ async function toolScreenshot({ tabId }) {
         `(a background tab of the user's window, or a minimised window). Work in a tab from ` +
         `browser_open_tab, which lives in the agent window, or call browser_activate_tab, which ` +
         `brings the tab to the front and takes focus.`
+    )
+  }
+
+  if (shot.stalled) {
+    throw new Error(
+      `Tab ${tab.id} (${tab.title || tab.url || "untitled"}) produced no frame within ${frameTimeoutMs} ms. ` +
+        `Its window is most likely fully covered by other browser windows, which stops rendering ` +
+        `on Windows. Clicks, typing and keys still work; verify with browser_query or ` +
+        `browser_evaluate. For a screenshot, call browser_activate_tab (takes focus), or start the ` +
+        `browser with --disable-backgrounding-occluded-windows.`
     )
   }
 
