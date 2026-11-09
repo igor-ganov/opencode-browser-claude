@@ -112,9 +112,12 @@ Measured in Vivaldi 8.2 on Windows 11 (2026-11-09, shell hook for
   it with `ShowInactive()`), once on creation and again once shown. With another
   app in front, Windows refuses the activation and flashes the taskbar button.
   The extension answers each activation within 3 s of creation by focusing the
-  previous window again and calling `windows.update(id, { drawAttention: false })`.
-  With the user's Vivaldi window in front, foreground stayed on it; the agent
-  window held activation for about 36 ms.
+  previous window again. With the user's Vivaldi window in front, foreground
+  stayed on it; the agent window held activation for about 36 ms. With another
+  app in front, foreground stayed there, but the taskbar buttons of the agent
+  window and the previously active browser window flashed;
+  `windows.update(id, { drawAttention: false })` did not stop that flash. This
+  happens once per agent window.
 - `tabs.create` into an inactive window activates it; `tabs.move` and
   `tabs.update({ active: true })` do not. New agent tabs are therefore created
   inactive in the already-active window, moved into the agent window and shown

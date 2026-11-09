@@ -17,7 +17,8 @@
  * - tabs.move and tabs.update({ active: true }) never activate a window.
  * When another application has the foreground (`foreground: false`), Windows refuses those
  * activations and flashes the window's taskbar button instead, as it does for
- * windows.update({ focused: true }); windows.update({ drawAttention: false }) stops the flash.
+ * windows.update({ focused: true }); windows.update({ drawAttention: false }) does not stop
+ * that flash (measured: it ran its full count).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -133,7 +134,6 @@ const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}
         record("windows.update", { id, ...opts });
         const win = requireWindow(id);
         if (opts.focused) activateWindow(id);
-        if (opts.drawAttention === false) flashing.delete(id);
         if (opts.state) win.state = opts.state;
         return copyWindow(win);
       },
@@ -238,11 +238,16 @@ const isRendering = ({ tabs, windows }, tabId) => {
   return tab.active && windows.get(tab.windowId).state !== "minimized";
 };
 
-// What the user can see is left as it was: same focused window, same active tab, nothing flashing.
-const assertUserUntouched = (ext, before, what) => {
+// What the user can see is left as it was: same focused window and active tab, and no taskbar
+// button flashing beyond `allowedFlashes`.
+const assertUserUntouched = (ext, before, what, allowedFlashes = new Set()) => {
   assert.deepEqual(ext.userView(), before, `${what} moved the user's focus or active tab`);
-  assert.deepEqual([...ext.flashing], [], `${what} left a taskbar button flashing`);
+  assert.deepEqual([...ext.flashing].filter((id) => !allowedFlashes.has(id)), [], `${what} made a taskbar button flash`);
 };
+
+// Behind another app, Vivaldi's activation of a new window, and the hand-back that keeps
+// it from taking the foreground when the browser is in front, flash once per agent window.
+const creationFlashes = (ext, tabId) => new Set([ext.tabs.get(tabId).windowId, USER_WINDOW]);
 
 const TOOL_RUNS = (tabId) => [
   ["navigate", { url: "https://agent.example/next", tabId }],
@@ -269,13 +274,17 @@ for (const { name, model } of MODELS) {
       const before = ext.userView();
 
       const opened = await ext.executeTool("open_tab", openArgs);
-      assertUserUntouched(ext, before, "open_tab");
+      const allowed = creationFlashes(ext, opened.tabId);
+      assertUserUntouched(ext, before, "open_tab", allowed);
       assert.ok(isRendering(ext, opened.tabId), "the agent tab must be the active tab of a non-minimised window");
 
+      const flashedAtCreation = [...ext.flashing];
+      ext.flashing.clear();
       for (const [tool, args] of TOOL_RUNS(opened.tabId)) {
         await ext.executeTool(tool, args);
         assertUserUntouched(ext, before, tool);
       }
+      assert.ok(flashedAtCreation.length <= 2);
       assert.deepEqual(focusStealingCalls(ext.calls), []);
     });
   }
@@ -284,6 +293,7 @@ for (const { name, model } of MODELS) {
     const ext = await loadExtension(model);
     const before = ext.userView();
     const first = await ext.executeTool("open_tab", { url: "https://agent.example/1" });
+    ext.flashing.clear();
     const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
 
     assert.equal(ext.tabs.get(second.tabId).windowId, ext.tabs.get(first.tabId).windowId);
@@ -305,10 +315,11 @@ for (const { name, model } of MODELS) {
     assert.notEqual(firstWindow, USER_WINDOW, "agent tabs must not open in the user's window");
     await ext.chrome.windows.remove(firstWindow);
 
+    ext.flashing.clear();
     const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
     assert.ok(isRendering(ext, second.tabId));
     assert.notEqual(ext.tabs.get(second.tabId).windowId, USER_WINDOW);
-    assertUserUntouched(ext, before, "open_tab after the agent window closed");
+    assertUserUntouched(ext, before, "open_tab after the agent window closed", creationFlashes(ext, second.tabId));
     assert.deepEqual(focusStealingCalls(ext.calls), []);
   });
 

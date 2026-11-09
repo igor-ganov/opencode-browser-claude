@@ -347,9 +347,9 @@ async function getTabById(tabId) {
 // - a new agent tab is created inactive in the window that is already the active one,
 //   then moved into the agent window and shown there;
 // - when the new agent window gets activated anyway, focus is handed straight back to the
-//   window that had it, and the taskbar flash Windows shows for a refused activation
-//   (another app in front, see SetForegroundWindow remarks) is stopped with
-//   drawAttention: false.
+//   window that had it. With another app in front, Windows refuses both activations and
+//   flashes the taskbar buttons instead (SetForegroundWindow remarks); drawAttention: false
+//   does not stop that flash (measured), so it happens once per agent window.
 const AGENT_WINDOW_KEY = "agentWindowId"
 const HAND_BACK_WINDOW_MS = 3000
 
@@ -362,9 +362,6 @@ const findAgentWindow = async () => findWindow(await readAgentWindowId())
 
 const findActiveNormalWindow = () => chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined)
 
-const stopFlashing = (windowIds) =>
-  Promise.all(windowIds.map((id) => chrome.windows.update(id, { drawAttention: false }).catch(() => {})))
-
 // While a new agent window settles, every activation of it is answered by handing focus
 // back: Vivaldi activates a new window once when it is created and again once it is shown.
 // { to: window that had focus, from: the agent window once known, seen: ids activated
@@ -373,7 +370,6 @@ let focusGuard
 
 async function handBackFocus(guard) {
   await chrome.windows.update(guard.to, { focused: true }).catch(() => {})
-  await stopFlashing([guard.to, guard.from])
 }
 
 const noteFocusChange = (windowId) => {

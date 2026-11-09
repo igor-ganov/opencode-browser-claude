@@ -110,8 +110,9 @@ window.
   message saying so. Check the page with `browser_query` / `browser_evaluate`
   instead; take a screenshot only when one is really needed.
 - In Vivaldi, creating the agent window flickers focus for a few tens of
-  milliseconds; the extension hands focus straight back. Opening later tabs moves
-  nothing.
+  milliseconds (the extension hands focus straight back), or, when another app is
+  in front, flashes two taskbar buttons. This happens once per agent window;
+  later tabs move nothing. So keep the agent window open and reuse your tabs.
 - `browser_activate_tab({ tabId })` brings a tab and its window to the front and
   **takes the user's focus**. Use it only when the user asked for it, or for a tab
   in the user's own windows that must render. Never use it for routine work.
