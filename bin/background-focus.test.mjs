@@ -8,6 +8,15 @@
  * - tabs.create without windowId opens in the focused window and, unless `active: false`,
  *   becomes that window's active tab;
  * - tabs.update({ active: true }) switches the window's active tab.
+ *
+ * The `vivaldi` model adds what was measured in Vivaldi 8.2 on Windows 11 (shell-hook log of
+ * HSHELL_FLASH and chrome.windows.onFocusChanged, 2026-11-09):
+ * - windows.create activates the new window shortly after it resolves, `focused: false` or not;
+ * - tabs.create into a window that is not the active one activates that window;
+ * - tabs.move and tabs.update({ active: true }) never activate a window.
+ * When another application has the foreground (`foreground: false`), Windows refuses those
+ * activations and flashes the window's taskbar button instead, as it does for
+ * windows.update({ focused: true }); windows.update({ drawAttention: false }) stops the flash.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -31,13 +40,15 @@ const event = () => {
   };
 };
 
-const createFakeBrowser = (manifest) => {
+const createFakeBrowser = (manifest, { vivaldi = false, foreground = true } = {}) => {
   const windows = new Map([[USER_WINDOW, { id: USER_WINDOW, focused: true, state: "maximized", type: "normal" }]]);
   const tabs = new Map([
     [USER_TAB, { id: USER_TAB, windowId: USER_WINDOW, active: true, url: "https://user.example/", title: "User" }],
     [USER_OTHER_TAB, { id: USER_OTHER_TAB, windowId: USER_WINDOW, active: false, url: "https://other.example/", title: "Other" }],
   ]);
   const session = new Map();
+  const flashing = new Set();
+  const focusChanged = event();
   const calls = [];
   let nextId = 100;
 
@@ -46,6 +57,14 @@ const createFakeBrowser = (manifest) => {
   const copyWindow = (win, populate) =>
     populate ? { ...win, tabs: [...tabs.values()].filter((t) => t.windowId === win.id).map(copyTab) } : { ...win };
   const focusWindow = (id) => windows.forEach((w) => { w.focused = w.id === id; });
+  // An activation by the browser itself: focus moves, and outside the foreground it also flashes.
+  const activateWindow = (id) => {
+    if (!windows.has(id) || focusedWindow()?.id === id) return;
+    focusWindow(id);
+    if (!foreground) flashing.add(id);
+    focusChanged.emit(id);
+  };
+  const activateLater = (id) => setTimeout(() => activateWindow(id));
   const activateTab = (tab) => {
     [...tabs.values()].filter((t) => t.windowId === tab.windowId).forEach((t) => { t.active = t.id === tab.id; });
   };
@@ -64,6 +83,7 @@ const createFakeBrowser = (manifest) => {
   const createTab = ({ windowId, url, active = true }) => {
     const tab = { id: nextId++, windowId: windowId ?? focusedWindow().id, active: false, url: url ?? "chrome://newtab/", title: "" };
     requireWindow(tab.windowId);
+    if (vivaldi) activateLater(tab.windowId);
     tabs.set(tab.id, tab);
     if (active) activateTab(tab);
     return tab;
@@ -90,7 +110,9 @@ const createFakeBrowser = (manifest) => {
     },
     windows: {
       WINDOW_ID_CURRENT: -2,
+      WINDOW_ID_NONE: -1,
       onRemoved: event(),
+      onFocusChanged: focusChanged,
       get: async (id, opts) => copyWindow(requireWindow(id), opts?.populate),
       getAll: async (opts) => [...windows.values()].map((w) => copyWindow(w, opts?.populate)),
       getLastFocused: async (opts) => copyWindow(focusedWindow(), opts?.populate),
@@ -99,13 +121,14 @@ const createFakeBrowser = (manifest) => {
         const win = { id: nextId++, focused: false, state: opts.state ?? "normal", type: opts.type ?? "normal" };
         windows.set(win.id, win);
         createTab({ windowId: win.id, url: opts.url, active: true });
-        if (opts.focused !== false) focusWindow(win.id);
+        if (opts.focused !== false) activateWindow(win.id);
         return copyWindow(win, true);
       },
       update: async (id, opts) => {
         record("windows.update", { id, ...opts });
         const win = requireWindow(id);
-        if (opts.focused) focusWindow(id);
+        if (opts.focused) activateWindow(id);
+        if (opts.drawAttention === false) flashing.delete(id);
         if (opts.state) win.state = opts.state;
         return copyWindow(win);
       },
@@ -139,6 +162,15 @@ const createFakeBrowser = (manifest) => {
         return copyTab(tab);
       },
       remove: async (id) => { tabs.delete(id); },
+      move: async (id, { windowId, index }) => {
+        record("tabs.move", { id, windowId, index });
+        requireWindow(windowId);
+        const tab = requireTab(id);
+        const remaining = [...tabs.values()].filter((t) => t.windowId === tab.windowId && t.id !== id);
+        if (tab.active && remaining.length) remaining[0].active = true;
+        Object.assign(tab, { windowId, active: false });
+        return copyTab(tab);
+      },
       captureVisibleTab: async () => "data:image/png;base64,AAAA",
     },
     debugger: {
@@ -165,26 +197,41 @@ const createFakeBrowser = (manifest) => {
     userActiveTabId: [...tabs.values()].find((t) => t.windowId === USER_WINDOW && t.active)?.id,
   });
 
-  return { chrome, calls, tabs, windows, userView };
+  return { chrome, calls, tabs, windows, flashing, userView };
 };
 
-const loadExtension = async () => {
+const loadExtension = async (model) => {
   const [source, manifest] = await Promise.all([readFile(BACKGROUND, "utf8"), readFile(MANIFEST, "utf8").then(JSON.parse)]);
-  const browser = createFakeBrowser(manifest);
+  const browser = createFakeBrowser(manifest, model);
   const context = vm.createContext({ chrome: browser.chrome, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout });
   vm.runInContext(source, context, { filename: "background.js" });
-  return { ...browser, executeTool: context.executeTool };
+  // Lets activations the fake schedules after a call resolves (Vivaldi) run, and the
+  // extension react to them, before the test looks at the browser.
+  const settle = () => new Promise((resolve) => setTimeout(resolve)).then(() => new Promise((resolve) => setTimeout(resolve)));
+  const executeTool = async (tool, args) => {
+    const result = await context.executeTool(tool, args);
+    await settle();
+    return result;
+  };
+  return { ...browser, executeTool };
 };
 
-// Calls that move the user's UI: focusing a window or creating one that takes focus.
+// Calls that move the user's UI: focusing a window other than the user's own (handing focus
+// back to it is allowed) or creating a window that asks for focus.
 const focusStealingCalls = (calls) =>
   calls.filter(({ api, args }) =>
-    (api === "windows.update" && args.focused === true) ||
+    (api === "windows.update" && args.focused === true && args.id !== USER_WINDOW) ||
     (api === "windows.create" && args.focused !== false));
 
 const isRendering = ({ tabs, windows }, tabId) => {
   const tab = tabs.get(tabId);
   return tab.active && windows.get(tab.windowId).state !== "minimized";
+};
+
+// What the user can see is left as it was: same focused window, same active tab, nothing flashing.
+const assertUserUntouched = (ext, before, what) => {
+  assert.deepEqual(ext.userView(), before, `${what} moved the user's focus or active tab`);
+  assert.deepEqual([...ext.flashing], [], `${what} left a taskbar button flashing`);
 };
 
 const TOOL_RUNS = (tabId) => [
@@ -199,62 +246,72 @@ const TOOL_RUNS = (tabId) => [
   ["screenshot", { tabId }],
 ];
 
-for (const openArgs of [{ url: "https://agent.example/" }, { url: "https://agent.example/", active: true }, { active: false }]) {
-  test(`open_tab ${JSON.stringify(openArgs)} and every tool on the agent tab leave the user's window and tab alone`, async () => {
-    const ext = await loadExtension();
+const MODELS = [
+  { name: "chrome", model: {} },
+  { name: "vivaldi, browser in the foreground", model: { vivaldi: true, foreground: true } },
+  { name: "vivaldi, another app in the foreground", model: { vivaldi: true, foreground: false } },
+];
+
+for (const { name, model } of MODELS) {
+  for (const openArgs of [{ url: "https://agent.example/" }, { url: "https://agent.example/", active: true }, { active: false }]) {
+    test(`[${name}] open_tab ${JSON.stringify(openArgs)} and every tool on the agent tab leave the user's window and tab alone`, async () => {
+      const ext = await loadExtension(model);
+      const before = ext.userView();
+
+      const opened = await ext.executeTool("open_tab", openArgs);
+      assertUserUntouched(ext, before, "open_tab");
+      assert.ok(isRendering(ext, opened.tabId), "the agent tab must be the active tab of a non-minimised window");
+
+      for (const [tool, args] of TOOL_RUNS(opened.tabId)) {
+        await ext.executeTool(tool, args);
+        assertUserUntouched(ext, before, tool);
+      }
+      assert.deepEqual(focusStealingCalls(ext.calls), []);
+    });
+  }
+
+  test(`[${name}] a second agent tab reuses the agent window, and work on the first brings it forward only inside that window`, async () => {
+    const ext = await loadExtension(model);
     const before = ext.userView();
+    const first = await ext.executeTool("open_tab", { url: "https://agent.example/1" });
+    const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
 
-    const opened = await ext.executeTool("open_tab", openArgs);
-    assert.deepEqual(ext.userView(), before, "open_tab moved the user's focus or active tab");
-    assert.ok(isRendering(ext, opened.tabId), "the agent tab must be the active tab of a non-minimised window");
+    assert.equal(ext.tabs.get(second.tabId).windowId, ext.tabs.get(first.tabId).windowId);
+    assert.ok(isRendering(ext, second.tabId), "the new agent tab must render");
+    assert.equal(ext.calls.filter(({ api }) => api === "windows.create").length, 1);
+    assertUserUntouched(ext, before, "the second open_tab");
 
-    for (const [tool, args] of TOOL_RUNS(opened.tabId)) {
-      await ext.executeTool(tool, args);
-      assert.deepEqual(ext.userView(), before, `${tool} moved the user's focus or active tab`);
+    await ext.executeTool("screenshot", { tabId: first.tabId });
+    assert.ok(isRendering(ext, first.tabId), "the screenshot target must render");
+    assertUserUntouched(ext, before, "screenshot");
+    assert.deepEqual(focusStealingCalls(ext.calls), []);
+  });
+
+  test(`[${name}] a closed agent window is replaced by a new unfocused one`, async () => {
+    const ext = await loadExtension(model);
+    const before = ext.userView();
+    const first = await ext.executeTool("open_tab", { url: "https://agent.example/1" });
+    const firstWindow = ext.tabs.get(first.tabId).windowId;
+    assert.notEqual(firstWindow, USER_WINDOW, "agent tabs must not open in the user's window");
+    await ext.chrome.windows.remove(firstWindow);
+
+    const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
+    assert.ok(isRendering(ext, second.tabId));
+    assert.notEqual(ext.tabs.get(second.tabId).windowId, USER_WINDOW);
+    assertUserUntouched(ext, before, "open_tab after the agent window closed");
+    assert.deepEqual(focusStealingCalls(ext.calls), []);
+  });
+
+  test(`[${name}] tools on a user tab the session claimed never switch that window's active tab`, async () => {
+    const ext = await loadExtension(model);
+    const before = ext.userView();
+    for (const [tool, args] of TOOL_RUNS(USER_OTHER_TAB).filter(([tool]) => tool !== "navigate")) {
+      await ext.executeTool(tool, args).catch(() => {});
+      assertUserUntouched(ext, before, tool);
     }
     assert.deepEqual(focusStealingCalls(ext.calls), []);
   });
 }
-
-test("a second agent tab reuses the agent window, and work on the first brings it forward only inside that window", async () => {
-  const ext = await loadExtension();
-  const before = ext.userView();
-  const first = await ext.executeTool("open_tab", { url: "https://agent.example/1" });
-  const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
-
-  assert.equal(ext.tabs.get(second.tabId).windowId, ext.tabs.get(first.tabId).windowId);
-  assert.equal(ext.calls.filter(({ api }) => api === "windows.create").length, 1);
-
-  await ext.executeTool("screenshot", { tabId: first.tabId });
-  assert.ok(isRendering(ext, first.tabId), "the screenshot target must render");
-  assert.deepEqual(ext.userView(), before);
-  assert.deepEqual(focusStealingCalls(ext.calls), []);
-});
-
-test("a closed agent window is replaced by a new unfocused one", async () => {
-  const ext = await loadExtension();
-  const before = ext.userView();
-  const first = await ext.executeTool("open_tab", { url: "https://agent.example/1" });
-  const firstWindow = ext.tabs.get(first.tabId).windowId;
-  assert.notEqual(firstWindow, USER_WINDOW, "agent tabs must not open in the user's window");
-  await ext.chrome.windows.remove(firstWindow);
-
-  const second = await ext.executeTool("open_tab", { url: "https://agent.example/2" });
-  assert.ok(isRendering(ext, second.tabId));
-  assert.notEqual(ext.tabs.get(second.tabId).windowId, USER_WINDOW);
-  assert.deepEqual(ext.userView(), before);
-  assert.deepEqual(focusStealingCalls(ext.calls), []);
-});
-
-test("tools on a user tab the session claimed never switch that window's active tab", async () => {
-  const ext = await loadExtension();
-  const before = ext.userView();
-  for (const [tool, args] of TOOL_RUNS(USER_OTHER_TAB).filter(([tool]) => tool !== "navigate")) {
-    await ext.executeTool(tool, args).catch(() => {});
-    assert.deepEqual(ext.userView(), before, `${tool} moved the user's focus or active tab`);
-  }
-  assert.deepEqual(focusStealingCalls(ext.calls), []);
-});
 
 test("activate_tab is the one tool that still brings a tab and its window to the front", async () => {
   const ext = await loadExtension();
