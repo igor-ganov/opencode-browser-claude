@@ -332,6 +332,44 @@ async function getTabById(tabId) {
   return tabId ? await chrome.tabs.get(tabId) : await getActiveTab()
 }
 
+// --- Agent window --------------------------------------------------------------------
+// Tabs the agent opens live in a window of their own, created unfocused
+// (`focused: false`) and in the normal state, so the user's windows keep their focus
+// and their active tabs. Each window renders its active tab, so the agent tab still
+// produces frames for screenshots and trusted input; with several agent tabs, the one
+// being worked on is brought forward inside the agent window only.
+// The id lives in storage.session so a restarted service worker finds the same window.
+const AGENT_WINDOW_KEY = "agentWindowId"
+
+const readAgentWindowId = async () => (await chrome.storage.session.get(AGENT_WINDOW_KEY))[AGENT_WINDOW_KEY]
+
+const findWindow = (windowId) =>
+  Number.isInteger(windowId) ? chrome.windows.get(windowId).catch(() => undefined) : Promise.resolve(undefined)
+
+const findAgentWindow = async () => findWindow(await readAgentWindowId())
+
+async function openAgentWindow(url) {
+  const win = await chrome.windows.create({ url, focused: false, state: "normal", type: "normal" })
+  await chrome.storage.session.set({ [AGENT_WINDOW_KEY]: win.id })
+  return win.tabs[0]
+}
+
+async function openAgentTab(url) {
+  const win = await findAgentWindow()
+  return win ? await chrome.tabs.create({ windowId: win.id, url, active: true }) : await openAgentWindow(url)
+}
+
+// Frames are rendered only for a window's active tab. Switching tabs inside the agent
+// window touches nothing of the user's; tabs elsewhere are never switched.
+async function bringForwardInAgentWindow(tab) {
+  if (tab.active || tab.windowId !== (await readAgentWindowId())) return tab
+  return await chrome.tabs.update(tab.id, { active: true })
+}
+
+async function getRenderableTab(tabId) {
+  return await bringForwardInAgentWindow(await getTabById(tabId))
+}
+
 async function runInPage(tabId, command, args) {
   const hasHostAccess = await hasHostAccessPermission()
   if (!hasHostAccess) {
@@ -1189,13 +1227,15 @@ async function toolGetActiveTab() {
   return { tabId: tab.id, content: { tabId: tab.id, url: tab.url, title: tab.title } }
 }
 
-async function toolOpenTab({ url, active = true }) {
-  const createOptions = {}
-  if (typeof url === "string" && url.trim()) createOptions.url = url.trim()
-  if (typeof active === "boolean") createOptions.active = active
-
-  const tab = await chrome.tabs.create(createOptions)
-  return { tabId: tab.id, content: { tabId: tab.id, url: tab.url, active: tab.active } }
+// `active` is accepted for compatibility and ignored: the new tab is always the active tab
+// of the unfocused agent window, never a tab of the user's windows.
+async function toolOpenTab({ url }) {
+  const target = typeof url === "string" && url.trim() ? url.trim() : undefined
+  const tab = await openAgentTab(target)
+  return {
+    tabId: tab.id,
+    content: { tabId: tab.id, url: tab.pendingUrl || tab.url, windowId: tab.windowId, agentWindow: true },
+  }
 }
 
 async function toolActivateTab({ tabId }) {
@@ -1217,17 +1257,16 @@ async function toolNavigate({ url, tabId }) {
   await chrome.tabs.update(tab.id, { url })
 
   await new Promise((resolve) => {
-    const listener = (updatedTabId, info) => {
-      if (updatedTabId === tab.id && info.status === "complete") {
-        chrome.tabs.onUpdated.removeListener(listener)
-        resolve()
-      }
-    }
-    chrome.tabs.onUpdated.addListener(listener)
-    setTimeout(() => {
+    const finish = () => {
+      clearTimeout(timer)
       chrome.tabs.onUpdated.removeListener(listener)
       resolve()
-    }, 30000)
+    }
+    const listener = (updatedTabId, info) => {
+      if (updatedTabId === tab.id && info.status === "complete") finish()
+    }
+    const timer = setTimeout(finish, 30000)
+    chrome.tabs.onUpdated.addListener(listener)
   })
 
   return { tabId: tab.id, content: `Navigated to ${url}` }
@@ -1354,7 +1393,7 @@ const keyEventFields = (key) => {
 
 async function toolPressKey({ key, selector, tabId, index = 0, timeoutMs, pollMs }) {
   if (!key) throw new Error("key is required")
-  const tab = await getTabById(tabId)
+  const tab = await getRenderableTab(tabId)
   const focused = selector ? await runInPage(tab.id, "focus", { selector, index, timeoutMs, pollMs }) : { ok: true }
   if (!focused?.ok) throw new Error(focused?.error || "Focus failed")
   const fields = keyEventFields(key)
@@ -1372,7 +1411,7 @@ async function toolPressKey({ key, selector, tabId, index = 0, timeoutMs, pollMs
 
 async function toolClick({ selector, tabId, index = 0, timeoutMs, pollMs }) {
   if (!selector) throw new Error("Selector is required")
-  const tab = await getTabById(tabId)
+  const tab = await getRenderableTab(tabId)
 
   // Preferred path: resolve the element in the page, then click its centre for
   // real via CDP.
@@ -1471,7 +1510,7 @@ async function dispatchTrustedDrag(tabId, from, to) {
 async function toolDrag({ selector, targetSelector, tabId, index = 0, targetIndex = 0, targetPosition, timeoutMs, pollMs }) {
   if (!selector) throw new Error("Selector is required")
   if (!targetSelector) throw new Error("targetSelector is required")
-  const tab = await getTabById(tabId)
+  const tab = await getRenderableTab(tabId)
   const points = await runInPage(tab.id, "drag_points", {
     selector, targetSelector, index, targetIndex, targetPosition, timeoutMs, pollMs,
   })
@@ -1512,7 +1551,7 @@ async function toolSelect({ selector, value, label, optionIndex, tabId, index = 
 }
 
 async function toolScreenshot({ tabId }) {
-  const tab = await getTabById(tabId)
+  const tab = await getRenderableTab(tabId)
 
   // `captureVisibleTab` ignores the tab id entirely and grabs whatever its
   // window happens to be showing, so asking for a background tab silently
@@ -1691,8 +1730,21 @@ async function toolSnapshot({ tabId }) {
 }
 
 async function toolGetTabs() {
-  const tabs = await chrome.tabs.query({})
-  const out = tabs.map((t) => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }))
+  const [tabs, windows, agentWindowId] = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.windows.getAll(),
+    readAgentWindowId(),
+  ])
+  const focusedWindowIds = new Set(windows.filter((w) => w.focused).map((w) => w.id))
+  const out = tabs.map((t) => ({
+    id: t.id,
+    url: t.url,
+    title: t.title,
+    active: t.active,
+    windowId: t.windowId,
+    windowFocused: focusedWindowIds.has(t.windowId),
+    agentWindow: t.windowId === agentWindowId,
+  }))
   return { content: JSON.stringify(out, null, 2) }
 }
 

@@ -21,7 +21,15 @@ const USER_WINDOW = 1;
 const USER_TAB = 11;
 const USER_OTHER_TAB = 12;
 
-const event = () => ({ addListener() {}, removeListener() {}, hasListener: () => false });
+const event = () => {
+  const listeners = new Set();
+  return {
+    addListener: (fn) => { listeners.add(fn); },
+    removeListener: (fn) => { listeners.delete(fn); },
+    hasListener: (fn) => listeners.has(fn),
+    emit: (...args) => [...listeners].forEach((fn) => fn(...args)),
+  };
+};
 
 const createFakeBrowser = (manifest) => {
   const windows = new Map([[USER_WINDOW, { id: USER_WINDOW, focused: true, state: "maximized", type: "normal" }]]);
@@ -60,6 +68,8 @@ const createFakeBrowser = (manifest) => {
     if (active) activateTab(tab);
     return tab;
   };
+
+  const tabUpdated = event();
 
   const chrome = {
     runtime: {
@@ -105,7 +115,7 @@ const createFakeBrowser = (manifest) => {
       },
     },
     tabs: {
-      onUpdated: event(),
+      onUpdated: tabUpdated,
       onRemoved: event(),
       query: async (q = {}) =>
         [...tabs.values()]
@@ -122,7 +132,10 @@ const createFakeBrowser = (manifest) => {
         record("tabs.update", { id, ...opts });
         const tab = requireTab(id);
         if (opts.active) activateTab(tab);
-        if (opts.url) Object.assign(tab, { url: opts.url, status: "complete" });
+        if (opts.url) {
+          Object.assign(tab, { url: opts.url, status: "complete" });
+          setTimeout(() => tabUpdated.emit(id, { status: "complete" }, copyTab(tab)));
+        }
         return copyTab(tab);
       },
       remove: async (id) => { tabs.delete(id); },
