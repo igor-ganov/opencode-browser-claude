@@ -102,6 +102,43 @@ test("browser_drag is exposed and forwarded to the extension under the plugin's 
   }
 });
 
+test("browser_evaluate and browser_press_key are exposed and forwarded under the plugin's session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "browser-mcp-eval-"));
+  const socketPath = socketPathFor(dir);
+  const { server, requests } = await startFakeBroker(socketPath);
+  try {
+    const pluginPath = join(dir, "plugin.mjs");
+    await writeFile(pluginPath, `export default async () => ({ tool: {
+      browser_version: { args: {}, async execute() { return JSON.stringify({ sessionId: ${JSON.stringify(SESSION)} }); } },
+      browser_debug: { args: {}, async execute() { return ["loaded: true", "brokerSocket: " + ${JSON.stringify(socketPath)}].join("\\n"); } }
+    } });`);
+
+    const responses = await runServer(pluginPath, [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+      { id: 2, method: "tools/list" },
+      { id: 3, method: "tools/call", params: { name: "browser_evaluate", arguments: { expression: "document.title", tabId: 7 } } },
+      { id: 4, method: "tools/call", params: { name: "browser_press_key", arguments: { key: "Enter", selector: "#ok", tabId: 7 } } },
+    ]);
+
+    const tools = responses.get(2).tools;
+    assert.deepEqual(tools.find((t) => t.name === "browser_evaluate")?.inputSchema.required, ["expression"]);
+    assert.deepEqual(tools.find((t) => t.name === "browser_press_key")?.inputSchema.required, ["key"]);
+
+    assert.deepEqual(
+      requests.map(({ tool, args, sessionId }) => ({ tool, args, sessionId })),
+      [
+        { tool: "evaluate", args: { expression: "document.title", tabId: 7 }, sessionId: SESSION },
+        { tool: "press_key", args: { key: "Enter", selector: "#ok", tabId: 7 }, sessionId: SESSION },
+      ],
+    );
+    assert.equal(responses.get(3).isError, undefined);
+    assert.equal(responses.get(4).isError, undefined);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("browser_drag is not offered when the plugin cannot report its session", async () => {
   const dir = await mkdtemp(join(tmpdir(), "browser-mcp-drag-"));
   try {

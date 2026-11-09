@@ -92,6 +92,22 @@ afterwards to confirm the new order, then save if the page asks.
 Background tabs do not render frames: screenshots and trusted input can stall on
 them. Call `browser_activate_tab({ tabId })` first when the tab is not in front.
 
+## When clicks report success but nothing happens
+
+A minimised or occluded window renders no frames. `browser_click` still answers
+"Clicked ... (trusted)", but the mouse event hits nothing, and screenshots time out.
+Two tools work without a rendered frame:
+
+- `browser_evaluate({ expression, tabId })` runs JavaScript in the page's main world
+  (promises awaited, value returned as JSON). Use it to call `el.click()`, to dispatch
+  `pointerdown`/`mousedown`/`pointerup`/`click` for menus that open on pointer events,
+  or to read state.
+- `browser_press_key({ key, selector, tabId })` focuses `selector` and sends a trusted
+  key (`Enter`, `Space`, `Escape`, `ArrowDown`, ...), which activates focused buttons
+  and menu items.
+
+Confirm the effect by re-querying the page; never trust the click message alone.
+
 A comma inside an attribute value (`[aria-label="WESII, server actions"]`) is
 read as a selector separator — match with `^=` / `$=` instead.
 

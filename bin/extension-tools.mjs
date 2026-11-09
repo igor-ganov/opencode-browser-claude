@@ -44,6 +44,42 @@ export const EXTENSION_TOOLS = [
       required: ["tabId"],
     },
   },
+  {
+    name: "browser_evaluate",
+    extensionTool: "evaluate",
+    description:
+      "Evaluate a JavaScript expression in the page's main world (CDP Runtime.evaluate) and return its " +
+      "JSON-serialisable value. Promises are awaited. Needs no rendered frame, so it works on background or " +
+      "minimised windows where trusted clicks and screenshots stall; use it to call el.click(), dispatch " +
+      "pointer events, or read state the DOM text does not show.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        expression: { type: "string" },
+        tabId: { type: "number" },
+      },
+      required: ["expression"],
+    },
+  },
+  {
+    name: "browser_press_key",
+    extensionTool: "press_key",
+    description:
+      "Press a key with real (trusted) keyboard input. When `selector` is given the element is focused first, " +
+      "so Enter/Space activates a button or menu item. `key` is a DOM key name: Enter, Escape, Tab, Space, " +
+      "ArrowDown, ArrowUp, Backspace, Delete, or a single character.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+        selector: { type: "string" },
+        index: { type: "number" },
+        tabId: { type: "number" },
+        timeoutMs: { type: "number" },
+      },
+      required: ["key"],
+    },
+  },
 ];
 
 const parseSessionId = (text) => {

@@ -300,6 +300,8 @@ async function executeTool(toolName, args) {
     navigate: toolNavigate,
     click: toolClick,
     drag: toolDrag,
+    evaluate: toolEvaluate,
+    press_key: toolPressKey,
     type: toolType,
     select: toolSelect,
     screenshot: toolScreenshot,
@@ -778,6 +780,16 @@ async function pageOps(command, args) {
       return { ok: false, error: `Element not found for selectors: ${selectors.join(", ")}` }
     }
     clickElement(match.chosen)
+    return { ok: true, selectorUsed: match.selectorUsed }
+  }
+
+  // Focus an element so a following trusted key press lands on it.
+  if (command === "focus") {
+    const match = await resolveMatches(selectors, index, timeoutMs, pollMs)
+    if (!match.chosen) {
+      return { ok: false, error: `Element not found for selectors: ${selectors.join(", ")}` }
+    }
+    match.chosen.focus()
     return { ok: true, selectorUsed: match.selectorUsed }
   }
 
@@ -1296,6 +1308,66 @@ async function dispatchTrustedClick(tabId, x, y) {
     })
     return { ok: true }
   })
+}
+
+// Runtime.evaluate needs no rendered frame, unlike Input.* and Page.captureScreenshot,
+// so it keeps working when the window is minimised or occluded.
+const describeException = ({ exceptionDetails }) =>
+  exceptionDetails?.exception?.description || exceptionDetails?.text || "Evaluation failed"
+
+async function toolEvaluate({ expression, tabId }) {
+  if (!expression) throw new Error("expression is required")
+  const tab = await getTabById(tabId)
+  const outcome = await withDebuggerSession(tab.id, async () => {
+    const result = await chrome.debugger.sendCommand({ tabId: tab.id }, "Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    })
+    return result.exceptionDetails
+      ? { ok: false, reason: describeException(result) }
+      : { ok: true, value: result.result?.value }
+  })
+  if (!outcome.ok) throw new Error(outcome.reason)
+  return { tabId: tab.id, content: JSON.stringify(outcome.value, undefined, 2) ?? "undefined" }
+}
+
+// DOM key name -> CDP key event fields. Single printable characters fall through to `text`.
+const KEY_DEFINITIONS = {
+  Enter: { code: "Enter", keyCode: 13, text: "\r" },
+  Escape: { code: "Escape", keyCode: 27 },
+  Tab: { code: "Tab", keyCode: 9 },
+  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
+  Backspace: { code: "Backspace", keyCode: 8 },
+  Delete: { code: "Delete", keyCode: 46 },
+  ArrowUp: { code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { code: "ArrowRight", keyCode: 39 },
+}
+
+const keyEventFields = (key) => {
+  const def = KEY_DEFINITIONS[key] || { text: key, keyCode: key.toUpperCase().charCodeAt(0) }
+  return { key: def.key || key, code: def.code, windowsVirtualKeyCode: def.keyCode, text: def.text }
+}
+
+async function toolPressKey({ key, selector, tabId, index = 0, timeoutMs, pollMs }) {
+  if (!key) throw new Error("key is required")
+  const tab = await getTabById(tabId)
+  const focused = selector ? await runInPage(tab.id, "focus", { selector, index, timeoutMs, pollMs }) : { ok: true }
+  if (!focused?.ok) throw new Error(focused?.error || "Focus failed")
+  const fields = keyEventFields(key)
+  const outcome = await withDebuggerSession(tab.id, async () => {
+    const send = (type, extra) =>
+      chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", { ...fields, ...extra, type })
+    await send(fields.text ? "keyDown" : "rawKeyDown", {})
+    await send("keyUp", { text: undefined })
+    return { ok: true }
+  })
+  if (!outcome.ok) throw new Error(outcome.reason)
+  const target = selector ? ` on ${focused.selectorUsed || selector}` : ""
+  return { tabId: tab.id, content: `Pressed ${key}${target}` }
 }
 
 async function toolClick({ selector, tabId, index = 0, timeoutMs, pollMs }) {
