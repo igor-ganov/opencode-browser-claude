@@ -339,7 +339,19 @@ async function getTabById(tabId) {
 // produces frames for screenshots and trusted input; with several agent tabs, the one
 // being worked on is brought forward inside the agent window only.
 // The id lives in storage.session so a restarted service worker finds the same window.
+//
+// Some Chromium browsers (Vivaldi 8.2 measured) ignore `focused: false` and activate the
+// new window shortly after windows.create resolves; they also activate an inactive window
+// that tabs.create opens a tab in. tabs.move and tabs.update({ active: true }) activate
+// nothing. So:
+// - a new agent tab is created inactive in the window that is already the active one,
+//   then moved into the agent window and shown there;
+// - when the new agent window gets activated anyway, focus is handed straight back to the
+//   window that had it, and the taskbar flash Windows shows for a refused activation
+//   (another app in front, see SetForegroundWindow remarks) is stopped with
+//   drawAttention: false.
 const AGENT_WINDOW_KEY = "agentWindowId"
+const HAND_BACK_WINDOW_MS = 3000
 
 const readAgentWindowId = async () => (await chrome.storage.session.get(AGENT_WINDOW_KEY))[AGENT_WINDOW_KEY]
 
@@ -348,15 +360,64 @@ const findWindow = (windowId) =>
 
 const findAgentWindow = async () => findWindow(await readAgentWindowId())
 
+const findActiveNormalWindow = () => chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined)
+
+const stopFlashing = (windowIds) =>
+  Promise.all(windowIds.map((id) => chrome.windows.update(id, { drawAttention: false }).catch(() => {})))
+
+// While a new agent window settles, every activation of it is answered by handing focus
+// back: Vivaldi activates a new window once when it is created and again once it is shown.
+// { to: window that had focus, from: the agent window once known, seen: ids activated
+//   before windows.create resolved, until: end of the guard }
+let focusGuard
+
+async function handBackFocus(guard) {
+  await chrome.windows.update(guard.to, { focused: true }).catch(() => {})
+  await stopFlashing([guard.to, guard.from])
+}
+
+const noteFocusChange = (windowId) => {
+  const guard = focusGuard
+  if (!guard) return
+  if (Date.now() > guard.until) {
+    focusGuard = undefined
+    return
+  }
+  if (guard.from === undefined) {
+    guard.seen.add(windowId)
+    return
+  }
+  if (windowId === guard.from) handBackFocus(guard).catch(() => {})
+}
+
+chrome.windows.onFocusChanged?.addListener(noteFocusChange)
+
 async function openAgentWindow(url) {
+  const prior = await findActiveNormalWindow()
+  const guard = prior ? { to: prior.id, seen: new Set(), until: Date.now() + HAND_BACK_WINDOW_MS } : undefined
+  focusGuard = guard
   const win = await chrome.windows.create({ url, focused: false, state: "normal", type: "normal" })
   await chrome.storage.session.set({ [AGENT_WINDOW_KEY]: win.id })
+  if (guard) {
+    guard.from = win.id
+    if (guard.seen.has(win.id)) await handBackFocus(guard)
+  }
   return win.tabs[0]
+}
+
+async function openTabInAgentWindow(agentWindowId, url) {
+  const host = await findActiveNormalWindow()
+  if (!host || host.id === agentWindowId) {
+    return await chrome.tabs.create({ windowId: agentWindowId, url, active: true })
+  }
+  const tab = await chrome.tabs.create({ windowId: host.id, url, active: false })
+  await chrome.tabs.move(tab.id, { windowId: agentWindowId, index: -1 })
+  return await chrome.tabs.update(tab.id, { active: true })
 }
 
 async function openAgentTab(url) {
   const win = await findAgentWindow()
-  return win ? await chrome.tabs.create({ windowId: win.id, url, active: true }) : await openAgentWindow(url)
+  return win ? await openTabInAgentWindow(win.id, url) : await openAgentWindow(url)
 }
 
 // Frames are rendered only for a window's active tab. Switching tabs inside the agent
@@ -1550,6 +1611,14 @@ async function toolSelect({ selector, value, label, optionIndex, tabId, index = 
   return { tabId: tab.id, content: `Selected ${summary || "option"} in ${used}` }
 }
 
+const readVisibility = async (tabId) =>
+  (
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: "document.visibilityState",
+      returnByValue: true,
+    })
+  )?.result?.value
+
 async function toolScreenshot({ tabId }) {
   const tab = await getRenderableTab(tabId)
 
@@ -1558,6 +1627,9 @@ async function toolScreenshot({ tabId }) {
   // returns an unrelated page -- someone else's inbox, in the worst case.
   // Capture the tab that was actually asked for, through the debugger.
   const shot = await withDebuggerSession(tab.id, async () => {
+    // A hidden page (background tab, minimised window) produces no frame, and
+    // Page.captureScreenshot would wait for one forever.
+    if ((await readVisibility(tab.id)) === "hidden") return { ok: false, hidden: true }
     const result = await chrome.debugger.sendCommand({ tabId: tab.id }, "Page.captureScreenshot", {
       format: "png",
       captureBeyondViewport: false,
@@ -1568,6 +1640,15 @@ async function toolScreenshot({ tabId }) {
 
   if (shot.ok) {
     return { tabId: tab.id, content: `data:image/png;base64,${shot.data}` }
+  }
+
+  if (shot.hidden) {
+    throw new Error(
+      `Tab ${tab.id} (${tab.title || tab.url || "untitled"}) is not rendering: its page is hidden ` +
+        `(a background tab of the user's window, or a minimised window). Work in a tab from ` +
+        `browser_open_tab, which lives in the agent window, or call browser_activate_tab, which ` +
+        `brings the tab to the front and takes focus.`
+    )
   }
 
   if (tab.active) {
