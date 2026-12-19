@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm, mkdir } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, mkdir, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -111,6 +111,87 @@ test("editing a module takes effect on the next call without restarting, and cli
     assert.deepEqual((await call(2)).content, [{ type: "text", text: "second" }]);
     assert.ok(lines.some((l) => l.method === "notifications/tools/list_changed" || l.id === 2), "call served");
     assert.equal((await request(3, "initialize", {})).capabilities.tools.listChanged, true);
+  } finally {
+    if (child && child.exitCode === null) child.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("tabs the session opens are recorded; browser_cleanup dry-runs by default and closes idle agent tabs, never the user's", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "browser-mcp-janitor-"));
+  const ledgerDir = join(dir, "ledger");
+  const closedLog = join(dir, "closed.txt");
+  const pluginPath = join(dir, "plugin.mjs");
+  let child;
+  try {
+    await writeFile(pluginPath, `
+      import { appendFileSync } from "node:fs";
+      const tabs = [
+        { id: 3, url: "https://user.test/", title: "user", active: true, windowFocused: true, agentWindow: false },
+      ];
+      let defaultTabId;
+      const pause = () => new Promise((r) => setTimeout(r, 15));
+      export default async () => ({ tool: {
+        browser_version: { args: {}, async execute() { return JSON.stringify({ sessionId: "s-test" }); } },
+        browser_debug: { args: {}, async execute() { return "brokerSocket: \\\\\\\\.\\\\pipe\\\\nobody-listens-here"; } },
+        browser_status: { args: {}, async execute() { return JSON.stringify({ session: { defaultTabId } }); } },
+        browser_list_claims: { args: {}, async execute() { return JSON.stringify({ claims: [] }); } },
+        browser_get_tabs: { args: {}, async execute() { await pause(); return JSON.stringify(tabs); } },
+        browser_open_tab: { args: {}, async execute() {
+          tabs.push({ id: 7, url: "https://agent.test/", title: "agent", active: true, windowFocused: false, agentWindow: true });
+          defaultTabId = 7;
+          return JSON.stringify({ tabId: 7, url: "https://agent.test/", agentWindow: true });
+        } },
+        browser_close_tab: { args: {}, async execute({ tabId }) {
+          appendFileSync(${JSON.stringify(closedLog)}, tabId + "\\n");
+          tabs.splice(tabs.findIndex((t) => t.id === tabId), 1);
+          return "closed";
+        } },
+      } });`);
+    child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
+      env: {
+        ...process.env,
+        OPENCODE_BROWSER_PLUGIN_PATH: pluginPath,
+        OPENCODE_BROWSER_MODULES_DIR: join(dir, "no-modules"),
+        OPENCODE_BROWSER_TAB_LEDGER_DIR: ledgerDir,
+        OPENCODE_BROWSER_TAB_IDLE_MS: "1",
+        OPENCODE_BROWSER_TAB_SWEEP_MS: "600000",
+        OPENCODE_BROWSER_TAB_FIRST_SWEEP_MS: "600000",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines = [];
+    let buffer = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buffer += chunk;
+      const parts = buffer.split("\n");
+      buffer = parts.pop();
+      lines.push(...parts.filter(Boolean).map((l) => JSON.parse(l)));
+    });
+    const request = async (id, method, params) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      for (let i = 0; i < 200 && !lines.some((l) => l.id === id); i++) await new Promise((r) => setTimeout(r, 25));
+      return lines.find((l) => l.id === id).result;
+    };
+    const call = (id, name, args = {}) => request(id, "tools/call", { name, arguments: args });
+    const readClosed = () => readFile(closedLog, "utf8").then((t) => t.trim().split("\n").filter(Boolean).map(Number), () => []);
+
+    const names = (await request(1, "tools/list", {})).tools.map((t) => t.name);
+    assert.ok(names.includes("browser_cleanup"), names.join(", "));
+    await call(2, "browser_open_tab", { url: "https://agent.test/" });
+    const ledgers = (await readdir(ledgerDir)).filter((n) => n.endsWith(".json") && n !== "janitor.json");
+    assert.equal(ledgers.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(join(ledgerDir, ledgers[0]), "utf8")).tabs), ["7"]);
+
+    const dry = JSON.parse((await call(3, "browser_cleanup")).content[0].text);
+    assert.equal(dry.dryRun, true);
+    assert.deepEqual(dry.wouldClose.map((e) => [e.tabId, e.reason]), [[7, "idle"]]);
+    assert.deepEqual(await readClosed(), []);
+
+    const real = JSON.parse((await call(4, "browser_cleanup", { dryRun: false })).content[0].text);
+    assert.deepEqual(real.closed.map((e) => e.tabId), [7]);
+    assert.deepEqual(await readClosed(), [7]);
+    assert.match(await readFile(join(ledgerDir, "cleanup.log"), "utf8"), /"tabId":7/);
   } finally {
     if (child && child.exitCode === null) child.kill();
     await rm(dir, { recursive: true, force: true });

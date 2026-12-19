@@ -176,8 +176,30 @@ to `false`. Undo it with `./uninstall.sh --reenable-claude-in-chrome`.
 | `OPENCODE_BROWSER_PLUGIN_PATH` | Force a specific `dist/plugin.js` (skips cache scanning) |
 | `OPENCODE_BROWSER_NODE` | Force a specific `node` binary for `run.sh` |
 | `OPENCODE_BROWSER_BACKEND=agent` | Use the upstream Playwright/`agent-browser` backend instead of your real browser |
+| `OPENCODE_BROWSER_TAB_*` | Tab cleanup limits, see below |
 
 The bridge logs to `~/.opencode-browser/claude-mcp.log`.
+
+## Tab cleanup
+
+Broker claims die with the bridge process (the MCP gateway stops an idle bridge
+after 120 s), so the tabs a session opened used to stay in the agent window
+forever. Each bridge now records the tabs its session uses in
+`~/.opencode-browser/tab-ledger/<pid>-<session>.json` with a heartbeat, and
+every minute one bridge (lock file) sweeps the agent window
+(`bin/tab-janitor.mjs`). It closes:
+
+| Reason | Rule | Default (variable) |
+|--------|------|--------------------|
+| `owner-gone` | owning bridge ended (pid gone or heartbeat stale) and tab idle | 10 min (`OPENCODE_BROWSER_TAB_ORPHAN_MS`) |
+| `idle` / `unowned` | no tool call and no url change on the tab | 30 min (`OPENCODE_BROWSER_TAB_IDLE_MS`) |
+| `waiting-expired` | tab brought to the front for the user (`browser_activate_tab`) | 4 h (`OPENCODE_BROWSER_TAB_WAITING_MS`) |
+| `cap` | more agent tabs than the cap: oldest idle tabs without a live owner first | 15 tabs (`OPENCODE_BROWSER_TAB_MAX`) |
+
+It never closes tabs outside the agent window, tabs a session claims, or the
+active tab of the focused window. `browser_cleanup` runs a sweep by hand (dry
+run unless `dryRun: false`); closed tabs are logged to
+`~/.opencode-browser/tab-ledger/cleanup.log`.
 
 ## Trusted clicks
 
