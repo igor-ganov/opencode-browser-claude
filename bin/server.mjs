@@ -24,11 +24,13 @@ import {
   existsSync,
   statSync,
   appendFileSync,
+  readFileSync,
 } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { EXTENSION_TOOLS, createExtensionTools, discoverBroker } from "./extension-tools.mjs";
+import { loadModules, parseModulesConfig, modulesSignature } from "./modules.mjs";
 
 const BRIDGE_VERSION = "1.0.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
@@ -233,6 +235,7 @@ async function loadTools() {
     }));
     log(`loaded ${toolList.length} tools from ${pluginPath}`);
     await loadExtensionTools();
+    await loadSubModules();
   } catch (err) {
     log(`FATAL: failed to load plugin from ${pluginPath}: ${err?.stack || err}`);
   }
@@ -253,6 +256,80 @@ async function loadExtensionTools() {
   ];
   log(`added extension-only tools: ${EXTENSION_TOOLS.map((t) => t.name).join(", ")}`);
 }
+
+// Sub-modules (bin/../modules/<name>/index.mjs, ~/.opencode-browser/modules/<name>/index.mjs;
+// OPENCODE_BROWSER_MODULES_DIR, when set, replaces both) add their own MCP tools on top of the browser tools.
+// Per-module settings live in ~/.opencode-browser/modules.json: { "<name>": { "enabled": true, ... } }.
+const MODULES_CONFIG_PATH = join(HOME, ".opencode-browser", "modules.json");
+
+const moduleDirs = () => {
+  const override = (process.env.OPENCODE_BROWSER_MODULES_DIR || "").split(delimiter).filter(Boolean);
+  return override.length ? override : [join(HOME, ".opencode-browser", "modules"), join(__dirname, "..", "modules")];
+};
+
+const readModulesConfigText = () => {
+  try {
+    return readFileSync(MODULES_CONFIG_PATH, "utf8");
+  } catch {
+    return "{}";
+  }
+};
+
+// Modules reach the browser only through the registered tools, so they share its tab ownership.
+const browserFacade = () => {
+  const call = async (name, args = {}) => {
+    const tool = toolMap[name];
+    if (typeof tool?.execute !== "function") throw new Error(`Browser tool ${name} is unavailable`);
+    return tool.execute(args, {});
+  };
+  const evaluate = async (expression, tabId) => {
+    const text = await call("browser_evaluate", { expression, ...(tabId === undefined ? {} : { tabId }) });
+    return text === "undefined" ? undefined : JSON.parse(text);
+  };
+  return { call, evaluate };
+};
+
+// Everything registered before sub-modules; a reload rebuilds the module part on top of it.
+let baseToolMap = {};
+let baseToolList = [];
+let modulesSeen;
+let reloading = Promise.resolve();
+
+async function loadSubModules() {
+  baseToolMap = toolMap;
+  baseToolList = toolList;
+  await reloadSubModules();
+}
+
+async function reloadSubModules() {
+  const configText = readModulesConfigText();
+  modulesSeen = modulesSignature(moduleDirs(), configText);
+  const tools = await loadModules({
+    dirs: moduleDirs(),
+    config: parseModulesConfig(configText),
+    browser: browserFacade(),
+    reservedNames: new Set(Object.keys(baseToolMap)),
+    log,
+  });
+  const previous = JSON.stringify(toolList);
+  toolMap = { ...baseToolMap, ...Object.fromEntries(tools.map((t) => [t.name, { execute: t.execute }])) };
+  toolList = [...baseToolList, ...tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
+  if (tools.length) log(`sub-module tools: ${tools.map((t) => t.name).join(", ")}`);
+  return previous !== JSON.stringify(toolList);
+}
+
+/** Called before each request: edits to a module or modules.json apply without restarting the bridge. */
+const refreshSubModules = () => {
+  reloading = reloading.then(async () => {
+    if (modulesSignature(moduleDirs(), readModulesConfigText()) === modulesSeen) return;
+    try {
+      if (await reloadSubModules()) send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    } catch (err) {
+      log(`module reload failed: ${err?.stack || err}`);
+    }
+  });
+  return reloading;
+};
 
 /* ------------------------------------------------------------------ *
  * 4. Minimal MCP (JSON-RPC 2.0 over newline-delimited stdio)
@@ -294,7 +371,7 @@ async function handleMessage(msg) {
     case "initialize": {
       reply(id, {
         protocolVersion: params?.protocolVersion || DEFAULT_PROTOCOL_VERSION,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: "opencode-browser", version: BRIDGE_VERSION },
       });
       return;
@@ -309,12 +386,14 @@ async function handleMessage(msg) {
       return;
 
     case "tools/list":
+      await refreshSubModules();
       reply(id, { tools: toolList });
       return;
 
     case "tools/call": {
       const name = params?.name;
       const args = params?.arguments || {};
+      await refreshSubModules();
       const tool = toolMap[name];
       if (!tool || typeof tool.execute !== "function") {
         // Surface as a tool error (per MCP spec) rather than a protocol error.
@@ -324,7 +403,6 @@ async function handleMessage(msg) {
         });
         return;
       }
-      inFlight++;
       try {
         const result = await tool.execute(args, {});
         if (name === "browser_screenshot") {
@@ -350,9 +428,6 @@ async function handleMessage(msg) {
           ],
           isError: true,
         });
-      } finally {
-        inFlight--;
-        maybeExit();
       }
       return;
     }
@@ -418,9 +493,13 @@ async function main() {
         continue;
       }
       // handle async, but keep ordering best-effort
-      handleMessage(msg).catch((e) =>
-        log(`handler error: ${e?.stack || e}`),
-      );
+      inFlight++;
+      handleMessage(msg)
+        .catch((e) => log(`handler error: ${e?.stack || e}`))
+        .finally(() => {
+          inFlight--;
+          maybeExit();
+        });
     }
   });
   // When the client closes stdin, drain any in-flight tool calls before exiting

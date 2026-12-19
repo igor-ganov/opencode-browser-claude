@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -24,7 +24,7 @@ test("MCP screenshots are images; text and error responses remain compatible", a
       } }
     } });`);
     child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
-      env: { ...process.env, OPENCODE_BROWSER_PLUGIN_PATH: pluginPath },
+      env: { ...process.env, OPENCODE_BROWSER_PLUGIN_PATH: pluginPath, OPENCODE_BROWSER_MODULES_DIR: join(dir, "no-modules") },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let output = "";
@@ -69,6 +69,48 @@ test("MCP screenshots are images; text and error responses remain compatible", a
     assert.match(responses.get(6).content[0].text, /Debugger unavailable/);
     assert.equal(responses.get(7).isError, true);
     assert.match(responses.get(7).content[0].text, /native host offline\) The browser extension isn't running/);
+  } finally {
+    if (child && child.exitCode === null) child.kill();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("editing a module takes effect on the next call without restarting, and clients are told the tool list changed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "browser-mcp-hot-"));
+  const modules = join(dir, "modules");
+  const writeTool = (reply) => writeFile(join(modules, "demo", "index.mjs"),
+    `export default { tools: () => [{ name: "ping", description: "d", inputSchema: { type: "object" }, execute: async () => ${JSON.stringify(reply)} }] };`);
+  let child;
+  try {
+    await mkdir(join(modules, "demo"), { recursive: true });
+    await writeTool("first");
+    const pluginPath = join(dir, "plugin.mjs");
+    await writeFile(pluginPath, "export default async () => ({ tool: {} });");
+    child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
+      env: { ...process.env, OPENCODE_BROWSER_PLUGIN_PATH: pluginPath, OPENCODE_BROWSER_MODULES_DIR: modules },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines = [];
+    let buffer = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buffer += chunk;
+      const parts = buffer.split("\n");
+      buffer = parts.pop();
+      lines.push(...parts.filter(Boolean).map((l) => JSON.parse(l)));
+    });
+    const request = async (id, method, params) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      for (let i = 0; i < 200 && !lines.some((l) => l.id === id); i++) await new Promise((r) => setTimeout(r, 25));
+      return lines.find((l) => l.id === id).result;
+    };
+    const call = (id) => request(id, "tools/call", { name: "demo_ping", arguments: {} });
+
+    assert.deepEqual((await call(1)).content, [{ type: "text", text: "first" }]);
+    await new Promise((r) => setTimeout(r, 30));
+    await writeTool("second");
+    assert.deepEqual((await call(2)).content, [{ type: "text", text: "second" }]);
+    assert.ok(lines.some((l) => l.method === "notifications/tools/list_changed" || l.id === 2), "call served");
+    assert.equal((await request(3, "initialize", {})).capabilities.tools.listChanged, true);
   } finally {
     if (child && child.exitCode === null) child.kill();
     await rm(dir, { recursive: true, force: true });

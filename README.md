@@ -320,3 +320,32 @@ Note that upstream's npm package has been frozen at 4.6.1 since Feb 2026; see
 ## License
 
 [MIT](./LICENSE)
+
+---
+
+## Sub-modules
+
+Extra MCP tool sets that ride on the browser tools. A module is a folder `modules/<name>/index.mjs`
+(also scanned: `~/.opencode-browser/modules/`; `OPENCODE_BROWSER_MODULES_DIR` replaces both) whose default export is
+`{ description, tools: (ctx) => [{ name, description, inputSchema, execute(args) }] }`.
+`ctx` = `{ name, config, browser: { call(tool, args), evaluate(js, tabId) }, log }`. Tools are exposed as
+`<module>_<tool>`. A module that throws on load is logged to `~/.opencode-browser/claude-mcp.log` and skipped.
+Per-module settings and `"enabled": false` live in `~/.opencode-browser/modules.json`.
+
+Modules hot-reload: before every `tools/list` and `tools/call` the bridge compares a signature of all module files and
+`modules.json`; on a change it re-imports the modules from a fresh copy (helpers included) and sends
+`notifications/tools/list_changed`. Editing a module needs no restart; only `bin/` or the extension do.
+
+### outlook
+
+Reads Outlook on the web through your signed-in browser profile (no OAuth app). Tools: `outlook_list_unread`,
+`outlook_read_message`, `outlook_mark_read`, `outlook_mark_unread`.
+
+```json
+{ "outlook": { "accounts": { "work": "me@corp.com" }, "defaultAccount": "work" } }
+```
+
+`account` may be an alias or a raw address (passed as `login_hint`). Verified live on 2026-11-24: list, read, mark read and
+mark unread. Messages open by deep link (`/mail/inbox/id/<id>`), read state is flipped with the toolbar's Read / Unread
+toggle and re-checked in the list, so each `ok` is confirmed. Only rows Outlook has rendered (the visible part of the
+inbox list) are listed.

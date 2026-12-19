@@ -15,7 +15,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test bin/server.test.mjs bin/extension-tools.test.mjs bin/background-focus.test.mjs",
+    "test": "node --test bin/server.test.mjs bin/extension-tools.test.mjs bin/background-focus.test.mjs bin/modules.test.mjs modules/outlook/outlook.test.mjs",
     "check": "node bin/server.mjs --check",
     "start": "node bin/server.mjs",
     "setup": "./install.sh",

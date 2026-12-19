@@ -301,6 +301,7 @@ async function executeTool(toolName, args) {
     click: toolClick,
     drag: toolDrag,
     evaluate: toolEvaluate,
+    keep_visible: toolKeepVisible,
     press_key: toolPressKey,
     type: toolType,
     select: toolSelect,
@@ -1427,6 +1428,17 @@ async function toolEvaluate({ expression, tabId }) {
   })
   if (!outcome.ok) throw new Error(outcome.reason)
   return { tabId: tab.id, content: JSON.stringify(outcome.value, undefined, 2) ?? "undefined" }
+}
+
+// Pages in the unfocused agent window report visibilityState "hidden" and many apps draw nothing then.
+// Focus emulation lives in the debugger session, so the persistent session (the one console/errors
+// use, kept until the tab closes) carries it across later evaluate/click calls.
+async function toolKeepVisible({ tabId }) {
+  const tab = await getTabById(tabId)
+  const state = await ensureDebuggerAttached(tab.id)
+  if (!state.attached) throw new Error(state.unavailableReason || "Debugger session unavailable")
+  await chrome.debugger.sendCommand({ tabId: tab.id }, "Emulation.setFocusEmulationEnabled", { enabled: true })
+  return { tabId: tab.id, content: `Tab ${tab.id} renders as focused and visible` }
 }
 
 // DOM key name -> CDP key event fields. Single printable characters fall through to `text`.

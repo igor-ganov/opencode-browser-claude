@@ -47,6 +47,19 @@ export const EXTENSION_TOOLS = [
     },
   },
   {
+    name: "browser_keep_visible",
+    extensionTool: "keep_visible",
+    description:
+      "Make a background tab render as a focused, visible page without taking the user's focus (CDP focus " +
+      "emulation, kept until the tab closes). Pages in the unfocused agent window report visibilityState " +
+      "'hidden' and many apps (Outlook, React lists) draw nothing until they are visible.",
+    inputSchema: {
+      type: "object",
+      properties: { tabId: { type: "number" } },
+      required: ["tabId"],
+    },
+  },
+  {
     name: "browser_evaluate",
     extensionTool: "evaluate",
     description:

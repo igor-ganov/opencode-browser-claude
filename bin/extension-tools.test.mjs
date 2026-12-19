@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -41,7 +41,7 @@ const startFakeBroker = (socketPath) => {
 
 const runServer = async (pluginPath, messages) => {
   const child = spawn(process.execPath, [fileURLToPath(new URL("./server.mjs", import.meta.url))], {
-    env: { ...process.env, OPENCODE_BROWSER_PLUGIN_PATH: pluginPath },
+    env: { ...process.env, OPENCODE_BROWSER_PLUGIN_PATH: pluginPath, OPENCODE_BROWSER_MODULES_DIR: join(dirname(pluginPath), "no-modules") },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let output = "";
@@ -118,6 +118,7 @@ test("browser_evaluate and browser_press_key are exposed and forwarded under the
       { id: 2, method: "tools/list" },
       { id: 3, method: "tools/call", params: { name: "browser_evaluate", arguments: { expression: "document.title", tabId: 7 } } },
       { id: 4, method: "tools/call", params: { name: "browser_press_key", arguments: { key: "Enter", selector: "#ok", tabId: 7 } } },
+      { id: 5, method: "tools/call", params: { name: "browser_keep_visible", arguments: { tabId: 7 } } },
     ]);
 
     const tools = responses.get(2).tools;
@@ -129,10 +130,13 @@ test("browser_evaluate and browser_press_key are exposed and forwarded under the
       [
         { tool: "evaluate", args: { expression: "document.title", tabId: 7 }, sessionId: SESSION },
         { tool: "press_key", args: { key: "Enter", selector: "#ok", tabId: 7 }, sessionId: SESSION },
+        { tool: "keep_visible", args: { tabId: 7 }, sessionId: SESSION },
       ],
     );
     assert.equal(responses.get(3).isError, undefined);
     assert.equal(responses.get(4).isError, undefined);
+    assert.deepEqual(tools.find((t) => t.name === "browser_keep_visible")?.inputSchema.required, ["tabId"]);
+    assert.equal(responses.get(5).isError, undefined);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await rm(dir, { recursive: true, force: true });
