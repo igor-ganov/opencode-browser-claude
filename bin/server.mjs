@@ -31,6 +31,8 @@ import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { EXTENSION_TOOLS, createExtensionTools, discoverBroker } from "./extension-tools.mjs";
 import { loadModules, parseModulesConfig, modulesSignature } from "./modules.mjs";
+import { createTabJanitor, policyFromEnv } from "./tab-janitor.mjs";
+import { CLEANUP_TOOL, janitorBrowser, tabUsedBy, startJanitorTimers } from "./tab-tracking.mjs";
 
 const BRIDGE_VERSION = "1.0.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
@@ -234,7 +236,8 @@ async function loadTools() {
       inputSchema: buildInputSchema(def?.args),
     }));
     log(`loaded ${toolList.length} tools from ${pluginPath}`);
-    await loadExtensionTools();
+    const broker = await loadExtensionTools();
+    if (broker) loadJanitor(broker);
     await loadSubModules();
   } catch (err) {
     log(`FATAL: failed to load plugin from ${pluginPath}: ${err?.stack || err}`);
@@ -247,7 +250,7 @@ async function loadExtensionTools() {
   const broker = await discoverBroker(toolMap);
   if (!broker) {
     log("extension-only tools disabled: plugin did not report sessionId/brokerSocket");
-    return;
+    return undefined;
   }
   toolMap = { ...toolMap, ...createExtensionTools(broker) };
   toolList = [
@@ -255,6 +258,49 @@ async function loadExtensionTools() {
     ...EXTENSION_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
   ];
   log(`added extension-only tools: ${EXTENSION_TOOLS.map((t) => t.name).join(", ")}`);
+  return broker;
+}
+
+// Tab janitor: records the tabs this session uses and closes agent-window tabs nobody needs
+// (see tab-janitor.mjs). Ledgers live in OPENCODE_BROWSER_TAB_LEDGER_DIR or ~/.opencode-browser/tab-ledger.
+let janitor;
+
+function loadJanitor(broker) {
+  const policy = policyFromEnv(process.env);
+  janitor = createTabJanitor({
+    dir: process.env.OPENCODE_BROWSER_TAB_LEDGER_DIR || join(HOME, ".opencode-browser", "tab-ledger"),
+    pid: process.pid,
+    sessionId: broker.sessionId,
+    policy,
+    browser: janitorBrowser(() => toolMap),
+    log,
+  });
+  const cleanup = async (args) => JSON.stringify(await janitor.sweep({ dryRun: args?.dryRun !== false }), undefined, 2);
+  toolMap = { ...toolMap, [CLEANUP_TOOL.name]: { execute: cleanup } };
+  toolList = [...toolList, CLEANUP_TOOL];
+  startJanitorTimers(janitor, policy, log);
+  log(`tab janitor on (session ${broker.sessionId}, idle ${policy.idleMs} ms, orphan ${policy.orphanGraceMs} ms, cap ${policy.maxAgentTabs})`);
+}
+
+/** Notes which tab a call used, so the janitor knows the session still needs it. Never throws. */
+async function noteTabUse(name, args) {
+  if (!janitor) return;
+  try {
+    const used = await tabUsedBy(toolMap)(name, args);
+    if (used.forget !== undefined) await janitor.forget(used.forget);
+    if (used.tabId !== undefined) await janitor.record(used.tabId, { waiting: used.waiting });
+  } catch (err) {
+    log(`tab janitor: recording ${name} failed: ${err?.message || err}`);
+  }
+}
+
+/** Runs a registered tool and records its tab use, also when the tool fails (it may have opened a tab). */
+async function runTool(name, args) {
+  try {
+    return await toolMap[name].execute(args, {});
+  } finally {
+    await noteTabUse(name, args);
+  }
 }
 
 // Sub-modules (bin/../modules/<name>/index.mjs, ~/.opencode-browser/modules/<name>/index.mjs;
@@ -280,7 +326,7 @@ const browserFacade = () => {
   const call = async (name, args = {}) => {
     const tool = toolMap[name];
     if (typeof tool?.execute !== "function") throw new Error(`Browser tool ${name} is unavailable`);
-    return tool.execute(args, {});
+    return runTool(name, args);
   };
   const evaluate = async (expression, tabId) => {
     const text = await call("browser_evaluate", { expression, ...(tabId === undefined ? {} : { tabId }) });
@@ -404,7 +450,7 @@ async function handleMessage(msg) {
         return;
       }
       try {
-        const result = await tool.execute(args, {});
+        const result = await runTool(name, args);
         if (name === "browser_screenshot") {
           const image = typeof result === "string"
             ? /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(result)
